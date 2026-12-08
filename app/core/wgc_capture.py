@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from typing import Optional, Callable
+from ctypes import windll, c_int, c_void_p, c_uint, byref, POINTER, Structure, c_uint32
+
+import numpy as np
+from PySide6.QtCore import QObject, Signal, QTimer
+from PySide6.QtGui import QImage
+
+import winsdk.windows.graphics.capture as wgc
+import winsdk.windows.graphics.directx.direct3d11 as d3d11
+import winsdk.windows.graphics.directx as dx
+import winsdk.windows.foundation as foundation
+import winsdk.windows.system as system
+import winsdk.windows.graphics as graphics
+
+# D3D11 via ctypes for texture copy
+ID3D11Device = c_void_p
+ID3D11DeviceContext = c_void_p
+ID3D11Texture2D = c_void_p
+IDXGIResource = c_void_p
+
+DXGI_FORMAT_B8G8R8A8_UNORM = 87
+D3D11_USAGE_STAGING = 3
+D3D11_CPU_ACCESS_READ = 0x20000
+
+class D3D11_TEXTURE2D_DESC(Structure):
+    _fields_ = [
+        ("Width", c_uint),
+        ("Height", c_uint),
+        ("MipLevels", c_int),
+        ("ArraySize", c_int),
+        ("Format", c_int),
+        ("SampleDesc", c_uint * 2),  # DXGI_SAMPLE_DESC
+        ("Usage", c_int),
+        ("BindFlags", c_uint),
+        ("CPUAccessFlags", c_uint),
+        ("MiscFlags", c_uint),
+    ]
+
+class D3D11_MAPPED_SUBRESOURCE(Structure):
+    _fields_ = [
+        ("pData", c_void_p),
+        ("RowPitch", c_uint),
+        ("DepthPitch", c_uint),
+    ]
+
+LOG = logging.getLogger(__name__)
+
+
+@dataclass
+class CapturedFrame:
+    """A captured frame with metadata."""
+    image: QImage
+    timestamp: float
+    capture_duration_ms: float
+    frame_number: int
+
+
+class WGCCapture:
+    """
+    Windows Graphics Capture implementation for capturing a specific window.
+    Uses the Windows.Graphics.Capture API via winsdk.
+    """
+    
+    def __init__(self, hwnd: int):
+        self.hwnd = hwnd
+        self._session: Optional[wgc.GraphicsCaptureSession] = None
+        self._frame_pool: Optional[wgc.Direct3D11CaptureFramePool] = None
+        self._item: Optional[wgc.GraphicsCaptureItem] = None
+        self._device: Optional[d3d11.IDirect3DDevice] = None
+        self._d3d_device: Optional[c_void_p] = None
+        self._d3d_context: Optional[c_void_p] = None
+        self._staging_texture: Optional[c_void_p] = None
+        self._width = 0
+        self._height = 0
+        self._frame_callback: Optional[Callable[[np.ndarray], None]] = None
+        self._running = False
+        self._frame_count = 0
+        self._last_frame_time = 0.0
+        
+    def initialize(self) -> bool:
+        """Initialize WGC capture for the target window using HWND."""
+        try:
+            # Create WindowId from HWND and use try_create_from_window_id
+            import winsdk.windows.ui as ui
+            wid = ui.WindowId(self.hwnd)
+            self._item = wgc.GraphicsCaptureItem.try_create_from_window_id(wid)
+            
+            if self._item is None:
+                LOG.error(f"Failed to create capture item for HWND {self.hwnd}")
+                return False
+            
+            LOG.info(f"Created capture item: {self._item.display_name}")
+            
+            # Create D3D11 device - winsdk doesn't expose CreateFromD3D11Device factory
+            # This is a known limitation of the python winsdk package
+            self._device = d3d11.IDirect3DDevice.CreateFromD3D11Device(None)  # Will use default
+            
+            # Create frame pool
+            self._frame_pool = wgc.Direct3D11CaptureFramePool.CreateFreeThreaded(
+                self._device,
+                dx.DirectXPixelFormat.B8G8R8A8UIntNormalized,
+                2,  # Number of frames
+                self._item.Size
+            )
+            
+            # Create session
+            self._session = self._frame_pool.CreateCaptureSession(self._item)
+            
+            # Subscribe to frame arrived event
+            self._frame_pool.FrameArrived += self._on_frame_arrived
+            
+            self._width = int(self._item.Size.Width)
+            self._height = int(self._item.Size.Height)
+            
+            LOG.info(f"WGC initialized: {self._width}x{self._height}")
+            return True
+            
+        except AttributeError as e:
+            if "CreateFromD3D11Device" in str(e):
+                LOG.info("WGC unavailable (winsdk missing CreateFromD3D11Device factory), using mss fallback")
+                return False
+            LOG.exception("WGC initialization failed")
+            return False
+        except Exception as e:
+            LOG.exception("WGC initialization failed")
+            return False
+
+    def start(self, frame_callback: Callable[[np.ndarray], None]) -> bool:
+        """Start capturing frames."""
+        if not self._running and self._frame_pool:
+            self._frame_callback = frame_callback
+            self._running = True
+            self._session.StartCapture()
+            return True
+        return False
+
+    def stop(self) -> None:
+        """Stop capturing."""
+        self._running = False
+        if self._session:
+            self._session.Close()
+        if self._frame_pool:
+            self._frame_pool.Close()
+
+    def _on_frame_arrived(self, sender, args) -> None:
+        """Handle new frame arrival."""
+        if not self._running or not self._frame_callback:
+            return
+            
+        frame = sender.TryGetNextFrame()
+        if frame is None:
+            return
+            
+        try:
+            # Get the frame surface
+            surface = frame.Surface
+            if surface is None:
+                return
+                
+            # Copy to staging texture and read back
+            # This requires D3D11 device context operations
+            # For now, log and return
+            self._frame_count += 1
+            self._last_frame_time = time.time()
+            
+        except Exception as e:
+            LOG.exception("Frame processing failed")
+        finally:
+            frame.Close()
+
+
+class WGCCaptureFallback:
+    """
+    Fallback capture using mss when WGC is not available.
+    Maintains the same interface for compatibility.
+    Supports both full monitor and window-specific capture.
+    """
+    
+    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1):
+        import mss
+        self.hwnd = hwnd
+        self.monitor_index = monitor_index
+        self._sct = mss.mss()
+        self._running = False
+        self._frame_callback: Optional[Callable[[np.ndarray], None]] = None
+        self._capture_thread: Optional[threading.Thread] = None
+        self._frame_count = 0
+        self._last_frame_time = 0.0
+        
+        # Get capture region
+        self._monitor = self._get_capture_region()
+        self._width = self._monitor["width"]
+        self._height = self._monitor["height"]
+    
+    def _get_capture_region(self) -> dict:
+        """Get the capture region - either window rect or full monitor."""
+        if self.hwnd is not None:
+            # Try to get window rect
+            try:
+                from ctypes import windll, wintypes
+                rect = wintypes.RECT()
+                if windll.user32.GetWindowRect(self.hwnd, byref(rect)):
+                    width = rect.right - rect.left
+                    height = rect.bottom - rect.top
+                    if width > 0 and height > 0:
+                        return {
+                            "left": rect.left,
+                            "top": rect.top,
+                            "width": width,
+                            "height": height
+                        }
+            except Exception:
+                pass
+        
+        # Fallback to monitor
+        monitors = self._sct.monitors
+        if self.monitor_index < len(monitors):
+            return monitors[self.monitor_index]
+        return monitors[1] if len(monitors) > 1 else monitors[0]
+
+    def initialize(self) -> bool:
+        return True
+
+    def start(self, frame_callback: Callable[[np.ndarray], None]) -> bool:
+        if self._running:
+            return False
+        self._frame_callback = frame_callback
+        self._running = True
+        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self._capture_thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._running = False
+        if self._capture_thread:
+            self._capture_thread.join(timeout=2.0)
+
+    def _capture_loop(self) -> None:
+        import time
+        while self._running:
+            start = time.perf_counter()
+            try:
+                # Refresh capture region in case window moved
+                if self.hwnd is not None:
+                    self._monitor = self._get_capture_region()
+                    self._width = self._monitor["width"]
+                    self._height = self._monitor["height"]
+                
+                raw = self._sct.grab(self._monitor)
+                # Convert to numpy array (BGRA)
+                img = np.frombuffer(raw.bgra, dtype=np.uint8).reshape(
+                    self._height, self._width, 4
+                )
+                self._frame_count += 1
+                self._last_frame_time = time.time()
+                if self._frame_callback:
+                    self._frame_callback(img.copy())
+            except Exception as e:
+                LOG.exception("Capture loop error")
+            
+            # Throttle to ~30 fps max
+            elapsed = time.perf_counter() - start
+            sleep_time = max(0, 1/30 - elapsed)
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+
+def create_capture(hwnd: Optional[int] = None, monitor_index: int = 1):
+    """
+    Factory function to create the best available capture method.
+    Tries WGC first, falls back to mss.
+    """
+    if hwnd is not None:
+        capture = WGCCapture(hwnd)
+        if capture.initialize():
+            LOG.info("Using WGC capture")
+            return capture
+        LOG.info("WGC not available, falling back to mss")
+    
+    # Fallback to monitor/window capture
+    capture = WGCCaptureFallback(hwnd, monitor_index)
+    LOG.info("Using mss capture fallback")
+    return capture
+
+
+class CaptureManager(QObject):
+    """
+    Qt-friendly capture manager that emits frames via signals.
+    """
+    frame_captured = Signal(object, float, int)  # image_array, timestamp, frame_number
+    capture_error = Signal(str)
+    capture_started = Signal()
+    capture_stopped = Signal()
+    
+    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1):
+        super().__init__()
+        self._capture = create_capture(hwnd, monitor_index)
+        self._timer = QTimer()
+        self._timer.timeout.connect(self._poll_frame)
+        self._latest_frame = None
+        self._frame_timestamp = 0.0
+        self._frame_number = 0
+        
+    def start(self) -> bool:
+        def callback(frame):
+            self._latest_frame = frame
+            self._frame_timestamp = time.time()
+            self._frame_number += 1
+            
+        if self._capture.start(callback):
+            self._timer.start(33)  # ~30 fps polling
+            self.capture_started.emit()
+            return True
+        self.capture_error.emit("Failed to start capture")
+        return False
+        
+    def stop(self) -> None:
+        self._timer.stop()
+        self._capture.stop()
+        self.capture_stopped.emit()
+        
+    def _poll_frame(self) -> None:
+        if self._latest_frame is not None:
+            frame = self._latest_frame
+            self._latest_frame = None
+            self.frame_captured.emit(frame, self._frame_timestamp, self._frame_number)
+            
+    def get_stats(self) -> dict:
+        stats = {
+            "frame_count": self._capture._frame_count,
+            "last_frame_time": self._capture._last_frame_time,
+            "width": self._capture._width,
+            "height": self._capture._height,
+        }
+        # Add window position if available (for window capture)
+        if hasattr(self._capture, '_monitor') and isinstance(self._capture._monitor, dict):
+            stats["left"] = self._capture._monitor.get("left", 0)
+            stats["top"] = self._capture._monitor.get("top", 0)
+        return stats
+
+
+# Import time for CaptureManager
+import time

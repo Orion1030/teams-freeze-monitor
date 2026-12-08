@@ -1,0 +1,114 @@
+{
+  "target_hwnd": null,
+  "monitor_index": 1,
+  "capture_fps": 30,
+  "analysis_interval_ms": 250,
+  "freeze_dwell_frames": 8,
+  "recovery_dwell_frames": 4,
+  "max_accumulator": 100.0,
+  "increment_rate": 2.0,
+  "decrement_rate": 8.0,
+  "frozen_threshold": null,
+  "active_threshold": null,
+  "cache_expiry_ms": 30000,
+  "calibration_frames": 60,
+  "conservative_multiplier": 2.0,
+  "click_through": true,
+  "stale_indicator": true,
+  "roi_x": 0.0,
+  "roi_y": 0.0,
+  "roi_width": 1.0,
+  "roi_height": 1.0,
+  "ocr_enabled": false,
+  "ocr_region": {
+    "x": 0,
+    "y": 0,
+    "width": 1920,
+    "height": 240
+  },
+  "ocr_threads": 0,
+  "teams_log_monitoring_enabled": true,
+  "emergency_hotkey": "Ctrl+Shift+F12",
+  "disconnection_patterns": [
+    {
+      "text": "Reconnecting",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Reconnecting...",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Connection lost",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Trying to reconnect",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Network connection is poor",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Poor network quality",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "You're experiencing network issues",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Unable to connect",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Connection interrupted",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Attempting to reconnect",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    }
+  ],
+  "recovery_patterns": [
+    {
+      "text": "Connection restored",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "Connected",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    },
+    {
+      "text": "You're connected",
+      "is_regex": false,
+      "enabled": true,
+      "case_sensitive": false
+    }
+  ]
+}
