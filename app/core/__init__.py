@@ -1,2 +1,2 @@
-"""Core monitoring, OCR, and state-management modules."""
+"""Core capture, analysis, and freeze-monitoring modules."""
 

@@ -12,7 +12,8 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal, QTimer
 from PySide6.QtGui import QImage
 
-import winsdk.windows.graphics.capture as wgc
+import winrt.windows.graphics.capture as wgc
+import winrt.windows.graphics.capture.interop as wgc_interop
 import winsdk.windows.graphics.directx.direct3d11 as d3d11
 import winsdk.windows.graphics.directx as dx
 import winsdk.windows.foundation as foundation
@@ -183,10 +184,11 @@ class WGCCaptureFallback:
     Supports both full monitor and window-specific capture.
     """
     
-    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1):
+    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1, fps: int = 30):
         import mss
         self.hwnd = hwnd
         self.monitor_index = monitor_index
+        self.fps = max(1, int(fps))
         self._sct = mss.mss()
         self._running = False
         self._frame_callback: Optional[Callable[[np.ndarray], None]] = None
@@ -265,14 +267,14 @@ class WGCCaptureFallback:
             except Exception as e:
                 LOG.exception("Capture loop error")
             
-            # Throttle to ~30 fps max
+            # Throttle to configured fps
             elapsed = time.perf_counter() - start
-            sleep_time = max(0, 1/30 - elapsed)
+            sleep_time = max(0, 1 / self.fps - elapsed)
             if sleep_time > 0:
                 time.sleep(sleep_time)
 
 
-def create_capture(hwnd: Optional[int] = None, monitor_index: int = 1):
+def create_capture(hwnd: Optional[int] = None, monitor_index: int = 1, fps: int = 30):
     """
     Factory function to create the best available capture method.
     Tries WGC first, falls back to mss.
@@ -283,68 +285,100 @@ def create_capture(hwnd: Optional[int] = None, monitor_index: int = 1):
             LOG.info("Using WGC capture")
             return capture
         LOG.info("WGC not available, falling back to mss")
-    
+
     # Fallback to monitor/window capture
-    capture = WGCCaptureFallback(hwnd, monitor_index)
+    capture = WGCCaptureFallback(hwnd, monitor_index, fps)
     LOG.info("Using mss capture fallback")
     return capture
 
 
+class LatestFrameMailbox:
+    """
+    Size-1 overwrite mailbox decoupling capture from analysis.
+
+    Ownership contract: the producer transfers ownership of a newly
+    created numpy array on put() and must NEVER mutate a published
+    frame. The consumer treats published frames as read-only.
+    If a capture source reuses an underlying buffer, it must copy
+    before publishing.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latest: Optional[tuple[np.ndarray, float, int]] = None
+
+    def put(self, frame: np.ndarray, timestamp: float, seq: int) -> None:
+        with self._lock:
+            self._latest = (frame, timestamp, seq)
+
+    def peek(self) -> Optional[tuple[np.ndarray, float, int]]:
+        with self._lock:
+            return self._latest
+
+    def clear(self) -> None:
+        with self._lock:
+            self._latest = None
+
+
 class CaptureManager(QObject):
     """
-    Qt-friendly capture manager that emits frames via signals.
+    Capture-only component. Grabs Teams window frames on a capture
+    thread and publishes owned copies into a size-1 mailbox.
+    FreezeMonitor polls the mailbox at its own (independent) rate.
     """
-    frame_captured = Signal(object, float, int)  # image_array, timestamp, frame_number
-    capture_error = Signal(str)
+
     capture_started = Signal()
     capture_stopped = Signal()
-    
-    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1):
+    capture_error = Signal(str)
+
+    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1, fps: int = 30):
         super().__init__()
-        self._capture = create_capture(hwnd, monitor_index)
-        self._timer = QTimer()
-        self._timer.timeout.connect(self._poll_frame)
-        self._latest_frame = None
-        self._frame_timestamp = 0.0
-        self._frame_number = 0
-        
+        self.mailbox = LatestFrameMailbox()
+        self._capture = create_capture(hwnd, monitor_index, fps)
+        self._seq = 0
+        self._running = False
+
     def start(self) -> bool:
-        def callback(frame):
-            self._latest_frame = frame
-            self._frame_timestamp = time.time()
-            self._frame_number += 1
-            
+        if self._running:
+            return True
+
+        def callback(frame: np.ndarray) -> None:
+            # frame is a newly owned copy from the capture source
+            # (mss path copies in WGCCaptureFallback); publish only.
+            self._seq += 1
+            self.mailbox.put(frame, time.time(), self._seq)
+
         if self._capture.start(callback):
-            self._timer.start(33)  # ~30 fps polling
+            self._running = True
             self.capture_started.emit()
             return True
         self.capture_error.emit("Failed to start capture")
         return False
-        
+
     def stop(self) -> None:
-        self._timer.stop()
-        self._capture.stop()
-        self.capture_stopped.emit()
-        
-    def _poll_frame(self) -> None:
-        if self._latest_frame is not None:
-            frame = self._latest_frame
-            self._latest_frame = None
-            self.frame_captured.emit(frame, self._frame_timestamp, self._frame_number)
-            
+        if self._running:
+            self._running = False
+            self._capture.stop()
+            self.capture_stopped.emit()
+
     def get_stats(self) -> dict:
         stats = {
-            "frame_count": self._capture._frame_count,
-            "last_frame_time": self._capture._last_frame_time,
-            "width": self._capture._width,
-            "height": self._capture._height,
+            "frame_count": getattr(self._capture, "_frame_count", 0),
+            "last_frame_time": getattr(self._capture, "_last_frame_time", 0.0),
+            "width": getattr(self._capture, "_width", 0),
+            "height": getattr(self._capture, "_height", 0),
         }
-        # Add window position if available (for window capture)
-        if hasattr(self._capture, '_monitor') and isinstance(self._capture._monitor, dict):
+        # Window/monitor position in physical screen coordinates.
+        if hasattr(self._capture, "_monitor") and isinstance(self._capture._monitor, dict):
             stats["left"] = self._capture._monitor.get("left", 0)
             stats["top"] = self._capture._monitor.get("top", 0)
+        else:
+            stats["left"] = 0
+            stats["top"] = 0
         return stats
 
-
-# Import time for CaptureManager
-import time
+    def get_window_rect(self):
+        """Current capture rectangle (outer Teams window) in physical pixels."""
+        from PySide6.QtCore import QRect
+        s = self.get_stats()
+        return QRect(int(s["left"]), int(s["top"]), int(s["width"]), int(s["height"]))
