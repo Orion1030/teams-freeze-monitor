@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+import logging
+
+from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter, QColor
 from PySide6.QtWidgets import QPushButton, QWidget
 
 from app.core.monitor import MonitorStatus
+from app.overlays.frozen_overlay import _physical_to_logical
 from app.utils.windows import exclude_from_capture
+
+LOG = logging.getLogger(__name__)
 
 
 class StatusOverlay(QWidget):
@@ -27,6 +32,8 @@ class StatusOverlay(QWidget):
         self._monitoring = False
         self.size_px = 18
         self.margin_px = 18
+        self._draw_size_px = 18
+        self._dpr = 1.0
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -60,23 +67,51 @@ class StatusOverlay(QWidget):
         self.size_px = max(8, size_px)
         self.margin_px = max(0, margin_px)
         cell = self.size_px + 6
-        self.setFixedSize(cell * 2, cell)
-        self.stop_button.setGeometry(cell, 0, cell, cell)
 
         if hasattr(monitor_rect, "left") and callable(monitor_rect.left):
-            x = monitor_rect.left() + self.margin_px
-            y = monitor_rect.top() + self.margin_px
+            phys_x = monitor_rect.left() + self.margin_px
+            phys_y = monitor_rect.top() + self.margin_px
         else:
-            x = monitor_rect.left + self.margin_px
-            y = monitor_rect.top + self.margin_px
+            phys_x = int(monitor_rect.left) + self.margin_px
+            phys_y = int(monitor_rect.top) + self.margin_px
 
-        self.move(x, y)
+        # monitor_rect is in PHYSICAL pixels (mss/Win32); QWidget geometry is
+        # LOGICAL. Passing physical coords to move() misplaces (or loses)
+        # the indicator on scaled/secondary laptop displays — convert first.
+        physical = QRect(phys_x, phys_y, cell * 2, cell)
+        logical, dpr = _physical_to_logical(physical)
+        self._dpr = dpr
+        self._draw_size_px = max(8, round(self.size_px / dpr)) if dpr else self.size_px
+        self.setFixedSize(max(1, logical.width()), max(1, logical.height()))
+        button_w = max(1, logical.width() // 2)
+        self.stop_button.setGeometry(logical.width() - button_w, 0, button_w, logical.height())
+
+        self.move(logical.x(), logical.y())
         if enabled:
             self.show()
             self.raise_()
-            exclude_from_capture(self)
+            excluded = exclude_from_capture(self)
+            LOG.info(
+                "StatusOverlay shown: physical=%s logical=%s geometry=%s dpr=%s excluded=%s",
+                physical.getCoords(), logical.getCoords(), self.geometry().getCoords(), dpr, excluded,
+            )
+            QTimer.singleShot(0, self._log_after_show)
         else:
             self.hide()
+
+    def _log_after_show(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        try:
+            screen = QApplication.screenAt(self.geometry().center())
+            LOG.info(
+                "StatusOverlay after show: widget_visible=%s geometry=%s screen=%s",
+                self.isVisible(), self.geometry().getCoords(),
+                (screen.name() if callable(getattr(screen, "name", None)) else getattr(screen, "name", None))
+                if screen is not None else "None",
+            )
+        except Exception:
+            LOG.debug("StatusOverlay after-show check failed", exc_info=True)
 
     def set_status(self, status: MonitorStatus) -> None:
         self.status = status
@@ -124,4 +159,4 @@ class StatusOverlay(QWidget):
         color = self.STATE_COLORS.get(self.status, QColor("#6b7280")) if self._monitoring else QColor("#6b7280")
         painter.setBrush(color)
         inset = 3
-        painter.drawEllipse(inset, inset, self.size_px, self.size_px)
+        painter.drawEllipse(inset, inset, self._draw_size_px, self._draw_size_px)

@@ -48,7 +48,8 @@ def main() -> None:
         monitor_index=1,
         capture_fps=30,
         analysis_interval_ms=250,
-        mad_threshold=2.0,
+        freeze_threshold=1.0,
+        recovery_threshold=5.0,
         buffer_limit=20,
     )
 

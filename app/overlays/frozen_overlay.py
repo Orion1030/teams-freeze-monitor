@@ -5,8 +5,8 @@ import logging
 from ctypes import wintypes
 from typing import Optional
 
-from PySide6.QtCore import Qt, QRect
-from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtCore import Qt, QRect, QTimer
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.utils.windows import exclude_from_capture, is_windows, set_click_through
@@ -175,6 +175,7 @@ class FrozenOverlay(QWidget):
         self._dpr = 1.0
         self._click_through = True
         self._excluded = False
+        self._test_mode = False
 
     @property
     def physical_rect(self) -> Optional[QRect]:
@@ -205,8 +206,60 @@ class FrozenOverlay(QWidget):
 
     def show_frame(self, frame) -> None:
         """Display a stored Teams frame (QImage) 1:1 over the window."""
+        self._test_mode = False
         pixmap = QPixmap.fromImage(frame)
         pixmap.setDevicePixelRatio(self._dpr)
+        self._show_pixmap(pixmap)
+
+    def show_test_pattern(self, physical_rect: QRect) -> None:
+        """Display a synthetic high-visibility pattern over physical_rect.
+
+        Overlay self-check that does not need Teams or freeze detection:
+        if this pattern is not visible on the expected display, the problem
+        is window placement/DPI/capture-affinity — not detection. Click the
+        pattern to dismiss it early.
+        """
+        w = max(64, int(physical_rect.width()))
+        h = max(64, int(physical_rect.height()))
+        img = QImage(w, h, QImage.Format.Format_ARGB32)
+        img.fill(QColor("#7c3aed"))
+        painter = QPainter(img)
+        try:
+            tile = 48
+            dark = QColor("#111827")
+            light = QColor("#facc15")
+            for y in range(0, h, tile):
+                for x in range(0, w, tile):
+                    painter.fillRect(x, y, tile, tile, dark if ((x // tile) + (y // tile)) % 2 == 0 else light)
+            band_h = max(90, h // 6)
+            painter.fillRect(0, h // 2 - band_h // 2, w, band_h, QColor("#dc2626"))
+            painter.setPen(QColor("#ffffff"))
+            font = QFont("Arial")
+            font.setBold(True)
+            font.setPixelSize(max(20, min(110, w // 10)))
+            painter.setFont(font)
+            painter.drawText(QRect(0, h // 2 - band_h // 2, w, band_h // 2 + 20),
+                             Qt.AlignmentFlag.AlignCenter, "OVERLAY TEST")
+            small = QFont("Arial")
+            small.setPixelSize(max(12, min(36, w // 28)))
+            painter.setFont(small)
+            painter.drawText(
+                QRect(0, h // 2 + 24, w, 60),
+                Qt.AlignmentFlag.AlignCenter,
+                f"physical rect: x={physical_rect.x()} y={physical_rect.y()} {w}x{h}",
+            )
+            painter.setPen(QPen(QColor("#facc15"), 10))
+            painter.drawRect(5, 5, w - 10, h - 10)
+        finally:
+            painter.end()
+        self.configure(physical_rect, click_through=False)
+        self._test_mode = True
+        pixmap = QPixmap.fromImage(img)
+        pixmap.setDevicePixelRatio(self._dpr)
+        LOG.info("FrozenOverlay TEST PATTERN requested for physical rect %s", physical_rect.getCoords())
+        self._show_pixmap(pixmap)
+
+    def _show_pixmap(self, pixmap: QPixmap) -> None:
         self._pixmap = pixmap
         self._visible = True
         if not self._excluded:
@@ -216,12 +269,38 @@ class FrozenOverlay(QWidget):
         self.show()
         self.raise_()
         self.update()
+        LOG.info(
+            "FrozenOverlay shown: physical=%s geometry=%s dpr=%s excluded=%s test=%s",
+            self._physical_rect.getCoords() if self._physical_rect is not None else None,
+            self.geometry().getCoords(), self._dpr, self._excluded, self._test_mode,
+        )
+        QTimer.singleShot(0, self._log_after_show)
+
+    def _log_after_show(self) -> None:
+        try:
+            screen = QApplication.screenAt(self.geometry().center())
+            LOG.info(
+                "FrozenOverlay after show: widget_visible=%s geometry=%s screen=%s",
+                self.isVisible(), self.geometry().getCoords(),
+                _screen_name(screen) if screen is not None else "None",
+            )
+        except Exception:
+            LOG.debug("FrozenOverlay after-show check failed", exc_info=True)
 
     def hide_overlay(self) -> None:
         if self._visible:
             self._visible = False
+            self._test_mode = False
             self._pixmap = None
             self.hide()
+
+    def mousePressEvent(self, event) -> None:
+        if self._test_mode:
+            LOG.info("FrozenOverlay test pattern dismissed by click")
+            self.hide_overlay()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def is_visible(self) -> bool:  # noqa: D102 - kept name from previous API
         return self._visible

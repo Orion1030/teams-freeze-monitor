@@ -12,13 +12,19 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal, QTimer
 from PySide6.QtGui import QImage
 
-import winrt.windows.graphics.capture as wgc
-import winrt.windows.graphics.capture.interop as wgc_interop
-import winsdk.windows.graphics.directx.direct3d11 as d3d11
-import winsdk.windows.graphics.directx as dx
-import winsdk.windows.foundation as foundation
-import winsdk.windows.system as system
-import winsdk.windows.graphics as graphics
+try:
+    import winrt.windows.graphics.capture as wgc
+    import winrt.windows.graphics.capture.interop as wgc_interop
+    import winsdk.windows.graphics.directx.direct3d11 as d3d11
+    import winsdk.windows.graphics.directx as dx
+    import winsdk.windows.foundation as foundation
+    import winsdk.windows.system as system
+    import winsdk.windows.graphics as graphics
+
+    _WGC_IMPORT_AVAILABLE = True
+except ImportError:  # winsdk/winrt optional; the mss path is the supported fallback
+    wgc = wgc_interop = d3d11 = dx = foundation = system = graphics = None  # type: ignore[assignment]
+    _WGC_IMPORT_AVAILABLE = False
 
 # D3D11 via ctypes for texture copy
 ID3D11Device = c_void_p
@@ -87,6 +93,15 @@ class WGCCapture:
         
     def initialize(self) -> bool:
         """Initialize WGC capture for the target window using HWND."""
+        if not _WGC_IMPORT_AVAILABLE:
+            LOG.info("WGC unavailable (winsdk/winrt not installed), using mss fallback")
+            return False
+        if not hasattr(d3d11.IDirect3DDevice, "CreateFromD3D11Device"):
+            # Known winsdk limitation: no D3D11 device factory is exposed, so
+            # frame-surface readback cannot be implemented via winsdk. Fall
+            # back honestly instead of silently dropping every frame.
+            LOG.info("WGC unavailable (winsdk missing CreateFromD3D11Device factory), using mss fallback")
+            return False
         try:
             # Create WindowId from HWND and use try_create_from_window_id
             import winsdk.windows.ui as ui
@@ -189,7 +204,8 @@ class WGCCaptureFallback:
         self.hwnd = hwnd
         self.monitor_index = monitor_index
         self.fps = max(1, int(fps))
-        self._sct = mss.mss()
+        # mss.MSS is the current API; mss.mss() is deprecated.
+        self._sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
         self._running = False
         self._frame_callback: Optional[Callable[[np.ndarray], None]] = None
         self._capture_thread: Optional[threading.Thread] = None
@@ -320,6 +336,26 @@ class LatestFrameMailbox:
             self._latest = None
 
 
+def _physical_window_rect(hwnd: Optional[int]) -> dict | None:
+    """Live outer window rect in physical pixels, or None if unavailable."""
+    if hwnd is None:
+        return None
+    try:
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        if windll.user32.GetWindowRect(int(hwnd), byref(rect)):
+            return {
+                "left": int(rect.left),
+                "top": int(rect.top),
+                "width": int(rect.right - rect.left),
+                "height": int(rect.bottom - rect.top),
+            }
+    except Exception:
+        LOG.debug("GetWindowRect failed for target window", exc_info=True)
+    return None
+
+
 class CaptureManager(QObject):
     """
     Capture-only component. Grabs Teams window frames on a capture
@@ -334,9 +370,16 @@ class CaptureManager(QObject):
     def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1, fps: int = 30):
         super().__init__()
         self.mailbox = LatestFrameMailbox()
+        self._hwnd = hwnd
         self._capture = create_capture(hwnd, monitor_index, fps)
         self._seq = 0
+        self._seq_lock = threading.Lock()
         self._running = False
+
+    def reset_sequence(self) -> None:
+        """Restart the published sequence (thread-safe; called on start/configure)."""
+        with self._seq_lock:
+            self._seq = 0
 
     def start(self) -> bool:
         if self._running:
@@ -345,8 +388,11 @@ class CaptureManager(QObject):
         def callback(frame: np.ndarray) -> None:
             # frame is a newly owned copy from the capture source
             # (mss path copies in WGCCaptureFallback); publish only.
-            self._seq += 1
-            self.mailbox.put(frame, time.time(), self._seq)
+            # Sequence assignment and publication are atomic so seq is
+            # monotonic in the mailbox even across a concurrent reset.
+            with self._seq_lock:
+                self._seq += 1
+                self.mailbox.put(frame, time.time(), self._seq)
 
         if self._capture.start(callback):
             self._running = True
@@ -368,8 +414,13 @@ class CaptureManager(QObject):
             "width": getattr(self._capture, "_width", 0),
             "height": getattr(self._capture, "_height", 0),
         }
-        # Window/monitor position in physical screen coordinates.
-        if hasattr(self._capture, "_monitor") and isinstance(self._capture._monitor, dict):
+        # Window/monitor position in physical screen coordinates. When a
+        # window is targeted, the live outer window rect is authoritative
+        # for every backend (the WGC path has no _monitor dict).
+        window_rect = _physical_window_rect(self._hwnd) if self._hwnd is not None else None
+        if window_rect is not None:
+            stats.update(window_rect)
+        elif hasattr(self._capture, "_monitor") and isinstance(self._capture._monitor, dict):
             stats["left"] = self._capture._monitor.get("left", 0)
             stats["top"] = self._capture._monitor.get("top", 0)
         else:

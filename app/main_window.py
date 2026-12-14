@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QRect, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QGridLayout,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app import __version__
 from app.core.monitor import FreezeMonitor, MonitorConfig, MonitorStatus, MonitorSnapshot
 from app.models.app_config import ConfigStore
 from app.overlays.status_overlay import StatusOverlay
@@ -51,7 +52,7 @@ STATUS_COLORS = {
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Teams Freeze Monitor")
+        self.setWindowTitle(f"Teams Freeze Monitor v{__version__}")
         self.resize(900, 720)
 
         self.config_store = ConfigStore()
@@ -59,10 +60,14 @@ class MainWindow(QMainWindow):
 
         self.monitor = FreezeMonitor(self._create_monitor_config(), self)
         self.status_overlay = StatusOverlay()
+        self._test_overlay_widget = None
 
         self._build_ui()
         self._connect_monitor()
         self._install_log_handler()
+        # Show the status indicator immediately (play icon) so monitoring
+        # can be started from the overlay itself.
+        self._configure_status_overlay()
         self.append_log("Application started")
 
     def _create_monitor_config(self) -> MonitorConfig:
@@ -106,8 +111,15 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.stop_monitoring)
         self.pause_button.clicked.connect(self.toggle_pause)
         self.settings_button.clicked.connect(self.open_settings)
+        self.test_overlay_button = QPushButton("Test Overlay")
+        self.test_overlay_button.setToolTip(
+            "Show a synthetic pattern over the target window/monitor for 8 seconds "
+            "(click it to dismiss) — verifies overlay placement without Teams"
+        )
+        self.test_overlay_button.clicked.connect(self._test_overlay)
         for button in (self.start_button, self.stop_button, self.pause_button, self.settings_button):
             controls.addWidget(button)
+        controls.addWidget(self.test_overlay_button)
         controls.addWidget(QLabel("Target:"))
         controls.addWidget(self.window_selector)
         controls.addStretch(1)
@@ -201,6 +213,7 @@ class MainWindow(QMainWindow):
             self.config = dialog.selected_config()
             self.config_store.save(self.config)
             self.monitor.configure(self._create_monitor_config())
+            self._configure_status_overlay()
             self.freeze_threshold_label.setText(f"{self.config.freeze_threshold:.2f}")
             self.recovery_threshold_label.setText(f"{self.config.recovery_threshold:.2f}")
             self.append_log("Settings saved")
@@ -208,6 +221,7 @@ class MainWindow(QMainWindow):
     def _on_window_selected(self, hwnd: int) -> None:
         self.config.target_hwnd = hwnd
         self.monitor.configure(self._create_monitor_config())
+        self._configure_status_overlay()
         self.append_log("Target window updated")
 
     def _on_state_changed(self, snapshot: MonitorSnapshot) -> None:
@@ -220,10 +234,37 @@ class MainWindow(QMainWindow):
         self.last_valid_label.setText("Yes" if snapshot.has_last_valid else "No")
         self._on_overlay_visibility(snapshot.overlay_visible)
 
+    def _target_monitor(self):
+        """Monitor (physical coords) hosting the target window, else the
+        configured fallback monitor."""
+        from app.utils.monitor_utils import enumerate_monitors, monitor_by_index
+
+        if self.config.target_hwnd:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                rect = wintypes.RECT()
+                if ctypes.windll.user32.GetWindowRect(self.config.target_hwnd, ctypes.byref(rect)):
+                    cx = (rect.left + rect.right) // 2
+                    cy = (rect.top + rect.bottom) // 2
+                    monitors = [m for m in enumerate_monitors() if not m.is_virtual]
+                    for monitor in monitors:
+                        if (monitor.left <= cx < monitor.left + monitor.width
+                                and monitor.top <= cy < monitor.top + monitor.height):
+                            return monitor
+                    if monitors:
+                        return min(
+                            monitors,
+                            key=lambda m: abs(m.left - cx) + abs(m.top - cy),
+                        )
+            except Exception:
+                LOG.debug("Target monitor lookup failed; using fallback monitor", exc_info=True)
+        return monitor_by_index(self.config.monitor_index)
+
     def _configure_status_overlay(self) -> None:
         try:
-            from app.utils.monitor_utils import monitor_by_index
-            monitor = monitor_by_index(self.config.monitor_index)
+            monitor = self._target_monitor()
         except Exception as exc:
             self.append_log(f"Unable to position status indicator: {exc}")
             return
@@ -234,7 +275,77 @@ class MainWindow(QMainWindow):
             self.config.click_through,
             True,
         )
-        self.status_overlay.set_monitoring(True)
+
+    def _target_physical_rect(self) -> QRect:
+        """Physical-pixel rect the frozen overlay would cover right now:
+        the live target-window rect, else the fallback monitor rect."""
+        if self.config.target_hwnd:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                rect = wintypes.RECT()
+                if ctypes.windll.user32.GetWindowRect(self.config.target_hwnd, ctypes.byref(rect)):
+                    return QRect(int(rect.left), int(rect.top),
+                                 int(rect.right - rect.left), int(rect.bottom - rect.top))
+            except Exception:
+                LOG.debug("GetWindowRect for test overlay failed", exc_info=True)
+        monitor = self._target_monitor()
+        return QRect(int(monitor.left), int(monitor.top), int(monitor.width), int(monitor.height))
+
+    def _test_overlay(self) -> None:
+        """Overlay self-check: synthetic pattern + status indicator, no Teams
+        or freeze detection involved. Isolates placement/DPI/affinity bugs."""
+        from app.overlays.frozen_overlay import FrozenOverlay
+
+        rect = self._target_physical_rect()
+        if self._test_overlay_widget is None:
+            self._test_overlay_widget = FrozenOverlay()
+        self._test_overlay_widget.show_test_pattern(rect)
+        QTimer.singleShot(8000, self._hide_test_overlay)
+        self._configure_status_overlay()
+        self._log_display_diagnostics(rect)
+        self.append_log(
+            "Overlay TEST shown for 8s over the target rect (click it to dismiss). "
+            "If you cannot see it, read the Display diagnostics lines in this log."
+        )
+
+    def _hide_test_overlay(self) -> None:
+        if self._test_overlay_widget is not None and self._test_overlay_widget.is_visible():
+            self._test_overlay_widget.hide_overlay()
+            self.append_log("Overlay TEST hidden (timeout)")
+
+    def _log_display_diagnostics(self, rect: QRect) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        from app.overlays.frozen_overlay import _screen_name
+        from app.utils.monitor_utils import enumerate_monitors
+        from app.utils.windows import process_dpi_awareness
+
+        self.append_log(f"Display diagnostics: process DPI awareness = {process_dpi_awareness()}")
+        self.append_log(f"Display diagnostics: test rect (physical) = {rect.getCoords()}")
+        try:
+            for screen in QGuiApplication.screens():
+                g = screen.geometry()
+                self.append_log(
+                    f"Display diagnostics: Qt screen {_screen_name(screen)!r} "
+                    f"logical geometry={g.getCoords()} DPR={screen.devicePixelRatio()}"
+                )
+        except Exception as exc:
+            self.append_log(f"Display diagnostics: Qt screens unavailable: {exc}")
+        try:
+            for monitor in enumerate_monitors():
+                self.append_log(
+                    f"Display diagnostics: physical monitor[{monitor.index}] "
+                    f"left={monitor.left} top={monitor.top} {monitor.width}x{monitor.height}"
+                    f"{' (virtual)' if monitor.is_virtual else ''}"
+                )
+        except Exception as exc:
+            self.append_log(f"Display diagnostics: physical monitors unavailable: {exc}")
+        self.append_log(
+            f"Display diagnostics: status indicator visible={self.status_overlay.isVisible()} "
+            f"geometry={self.status_overlay.geometry().getCoords()}"
+        )
 
     def _on_overlay_visibility(self, visible: bool) -> None:
         self.overlay_label.setText("VISIBLE" if visible else "HIDDEN")
@@ -246,5 +357,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.monitor.stop()
         self.status_overlay.close()
+        if self._test_overlay_widget is not None:
+            self._test_overlay_widget.hide_overlay()
+            self._test_overlay_widget.close()
         logging.getLogger().removeHandler(self.log_handler)
         super().closeEvent(event)

@@ -27,6 +27,36 @@ def is_windows() -> bool:
     return os.name == "nt"
 
 
+def process_dpi_awareness() -> str:
+    """Human-readable process DPI awareness (diagnostics for overlay placement).
+
+    Returns one of DPI_UNAWARE / SYSTEM / PER_MONITOR / PER_MONITOR_V2-ish
+    descriptions, or an 'unavailable' marker off-Windows/on failure. The
+    physical→logical overlay math assumes PER_MONITOR(_V2); SYSTEM/UNAWARE
+    processes get virtualized coordinates and can misplace overlays on
+    scaled laptop displays.
+    """
+    if not is_windows():
+        return "n/a (not Windows)"
+    try:
+        shcore = ctypes.windll.shcore
+        kernel32 = ctypes.windll.kernel32
+        shcore.GetProcessDpiAwareness.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        shcore.GetProcessDpiAwareness.restype = ctypes.c_long
+        awareness = ctypes.c_int(-1)
+        hr = shcore.GetProcessDpiAwareness(kernel32.GetCurrentProcess(), ctypes.byref(awareness))
+        if hr != 0:
+            return f"unknown (GetProcessDpiAwareness hr=0x{hr & 0xFFFFFFFF:08x})"
+        return {
+            0: "DPI_UNAWARE",
+            1: "SYSTEM",
+            2: "PER_MONITOR",
+        }.get(int(awareness.value), f"value={awareness.value}")
+    except Exception:
+        LOG.debug("GetProcessDpiAwareness failed", exc_info=True)
+        return "unavailable"
+
+
 def window_handle(widget) -> int:
     return int(widget.winId())
 
@@ -45,14 +75,28 @@ def set_click_through(widget, enabled: bool) -> bool:
 
 
 def exclude_from_capture(widget) -> bool:
+    """Exclude the window from capture via WDA_EXCLUDEFROMCAPTURE.
+
+    Returns True only when full capture exclusion was applied. The legacy
+    WDA_MONITOR fallback is reported as failure (with a warning) so callers
+    do not mistake partial protection for exclusion — screen-rectangle
+    capture (mss) may still see the window in that case.
+    """
     if not is_windows():
         return False
     hwnd = window_handle(widget)
     user32 = ctypes.windll.user32
+    user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
     try:
         if user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
             return True
-        return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_MONITOR))
+        if user32.SetWindowDisplayAffinity(hwnd, WDA_MONITOR):
+            LOG.warning(
+                "WDA_EXCLUDEFROMCAPTURE unavailable; WDA_MONITOR fallback applied "
+                "(capture exclusion may be partial)"
+            )
+        return False
     except Exception:
         LOG.exception("SetWindowDisplayAffinity failed")
         return False

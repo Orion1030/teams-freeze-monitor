@@ -25,7 +25,8 @@ class MonitorInfo:
 
 
 def enumerate_monitors() -> list[MonitorInfo]:
-    with mss.mss() as sct:
+    sct_factory = getattr(mss, "MSS", None) or getattr(mss, "mss")
+    with sct_factory() as sct:
         monitors = []
         for index, mon in enumerate(sct.monitors):
             monitors.append(

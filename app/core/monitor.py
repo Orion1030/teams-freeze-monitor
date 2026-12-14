@@ -205,7 +205,7 @@ class FreezeMonitor(QObject):
         if self._capture is not None:
             self._capture.mailbox.clear()
             # Capture restarts its sequence; stale frames/seq must not leak.
-            self._capture._seq = 0
+            self._capture.reset_sequence()
         self._last_processed_seq = -1
         self._status = MonitorStatus.ACTIVE
         self._buffer = deque(maxlen=max(4, self._config.buffer_limit))

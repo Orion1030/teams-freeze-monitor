@@ -69,6 +69,9 @@ class MADAnalyzer:
                 roi_reason=reason,
             )
 
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return done(None, None, False, "empty_frame")
+
         gray = self._preprocess(frame)
         roi_valid, roi_reason = self._check_roi_validity(gray)
 
@@ -101,30 +104,26 @@ class MADAnalyzer:
             gray = frame.astype(np.uint8)
 
         h, w = gray.shape
-        if h != self.TARGET_H or w != self.TARGET_W:
+        if h == self.TARGET_H and w == self.TARGET_W:
+            return gray
+        if h >= self.TARGET_H and w >= self.TARGET_W:
+            # Area-average downsample (fast path for typical window sizes).
             scale_h = h // self.TARGET_H
             scale_w = w // self.TARGET_W
-            if scale_h >= 1 and scale_w >= 1 and scale_h > 1 or scale_w > 1:
-                if scale_h >= 1 and scale_w >= 1:
-                    gray = gray[:self.TARGET_H * scale_h, :self.TARGET_W * scale_w]
-                    gray = gray.reshape(self.TARGET_H, scale_h, self.TARGET_W, scale_w)
-                    gray = gray.mean(axis=(1, 3)).astype(np.uint8)
-                else:
-                    gray = self._resize(gray)
-            else:
-                gray = self._resize(gray)
+            if scale_h >= 1 and scale_w >= 1:
+                gray = gray[:self.TARGET_H * scale_h, :self.TARGET_W * scale_w]
+                gray = gray.reshape(self.TARGET_H, scale_h, self.TARGET_W, scale_w)
+                return gray.mean(axis=(1, 3)).astype(np.uint8)
+        return self._resize_nearest(gray)
 
-        return gray
-
-    def _resize(self, gray: np.ndarray) -> np.ndarray:
-        try:
-            import cv2
-            return cv2.resize(gray, (self.TARGET_W, self.TARGET_H),
-                              interpolation=cv2.INTER_AREA)
-        except ImportError:
-            h, w = gray.shape
-            gray = gray[::max(1, h // self.TARGET_H), ::max(1, w // self.TARGET_W)]
-            return gray[:self.TARGET_H, :self.TARGET_W]
+    def _resize_nearest(self, gray: np.ndarray) -> np.ndarray:
+        """Nearest-neighbour resize to exactly TARGET_W x TARGET_H (pure NumPy)."""
+        h, w = gray.shape
+        if h == 0 or w == 0:
+            return np.zeros((self.TARGET_H, self.TARGET_W), dtype=np.uint8)
+        rows = np.minimum(np.arange(self.TARGET_H) * h // self.TARGET_H, h - 1)
+        cols = np.minimum(np.arange(self.TARGET_W) * w // self.TARGET_W, w - 1)
+        return gray[np.ix_(rows, cols)]
 
     def _check_roi_validity(self, gray: np.ndarray) -> Tuple[bool, str]:
         """Check if the (downsampled) frame is valid for analysis."""

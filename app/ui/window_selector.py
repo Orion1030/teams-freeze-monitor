@@ -268,23 +268,17 @@ class WindowSelectorDialog(QDialog):
         self._accept()
     
     def _update_preview(self, hwnd: int) -> None:
-        """Update preview with window thumbnail."""
+        """Show window geometry/state info in the preview area."""
         try:
             import ctypes
             from ctypes import wintypes
             user32 = ctypes.windll.user32
-            
+
             rect = wintypes.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
             w = rect.right - rect.left
             h = rect.bottom - rect.top
-            
-            # Try to capture a thumbnail using PrintWindow
-            import win32gui
-            import win32ui
-            import win32con
-            
-            # This is a simplified preview - just show info
+
             window = next((w for w in self._windows if w.hwnd == hwnd), None)
             if window:
                 info = (
