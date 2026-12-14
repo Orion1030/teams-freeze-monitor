@@ -57,20 +57,158 @@ def process_dpi_awareness() -> str:
         return "unavailable"
 
 
+def _dpi_awareness_value() -> int | None:
+    """Raw PROCESS_DPI_AWARENESS value (0=unaware, 1=system, 2=per-monitor)."""
+    if not is_windows():
+        return None
+    try:
+        shcore = ctypes.windll.shcore
+        kernel32 = ctypes.windll.kernel32
+        shcore.GetProcessDpiAwareness.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        shcore.GetProcessDpiAwareness.restype = ctypes.c_long
+        awareness = ctypes.c_int(-1)
+        if shcore.GetProcessDpiAwareness(kernel32.GetCurrentProcess(), ctypes.byref(awareness)) == 0:
+            return int(awareness.value)
+    except Exception:
+        LOG.debug("GetProcessDpiAwareness (value) failed", exc_info=True)
+    return None
+
+
+def enable_per_monitor_dpi_v2() -> bool:
+    """Switch the process to PER_MONITOR_AWARE_V2 before any window exists.
+
+    Must be called before QApplication/window creation. Packaged exes whose
+    manifest does not declare DPI awareness run SYSTEM-aware: Win32 window
+    rects then come back virtualized (scaled) while mss/DXGI capture rects
+    stay physical — mixing the two misplaces overlays on scaled laptop
+    displays (the classic "works on my 100%-scale monitor, invisible on the
+    150%-scale laptop panel" failure). Returns True if the context is set
+    (or was already per-monitor).
+    """
+    if not is_windows():
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4
+        ok = bool(user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
+        LOG.info("SetProcessDpiAwarenessContext(PER_MONITOR_V2) -> %s (awareness=%s)",
+                 ok, process_dpi_awareness())
+        return ok
+    except Exception:
+        LOG.debug("SetProcessDpiAwarenessContext failed", exc_info=True)
+        return False
+
+
+def window_coord_scale() -> float:
+    """Scale between physical pixels and this process's window coordinates.
+
+    1.0 when per-monitor aware (window coords ARE physical pixels). Under
+    SYSTEM/UNAWARE awareness Windows virtualizes window coords by the
+    system DPI scale, so physical rects must be divided by it before being
+    handed to Win32 window APIs.
+    """
+    if _dpi_awareness_value() == 2:
+        return 1.0
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetDpiForSystem.argtypes = []
+        user32.GetDpiForSystem.restype = ctypes.c_uint
+        dpi = int(user32.GetDpiForSystem())
+        return dpi / 96.0 if dpi else 1.0
+    except Exception:
+        return 1.0
+
+
+def set_window_physical_rect(widget, physical_rect) -> bool:
+    """Position/size a widget over a PHYSICAL-pixel rect via SetWindowPos.
+
+    Bypasses Qt logical-coordinate conversion entirely (which depends on
+    correct screen selection/DPR under scaled displays). The rect is
+    converted into this process's window-coordinate space first.
+    """
+    if not is_windows():
+        return False
+    try:
+        hwnd = window_handle(widget)
+        scale = window_coord_scale() or 1.0
+        x = round(physical_rect.x() / scale)
+        y = round(physical_rect.y() / scale)
+        w = max(1, round(physical_rect.width() / scale))
+        h = max(1, round(physical_rect.height() / scale))
+        user32 = ctypes.windll.user32
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        SWP_NOACTIVATE = 0x0010
+        HWND_TOPMOST = ctypes.c_void_p(-1)
+        ok = bool(user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE))
+        if not ok:
+            LOG.debug("SetWindowPos(physical) failed for rect (%s,%s,%s,%s) scale=%s",
+                      x, y, w, h, scale)
+        return ok
+    except Exception:
+        LOG.debug("SetWindowPos(physical) raised", exc_info=True)
+        return False
+
+
+def window_diagnostics(widget) -> dict:
+    """Win32 truth about a widget's native window (for overlay debugging).
+
+    Returns {visible, rect (window-coords l,t,r,b), exstyle} or an empty
+    dict off-Windows/on failure. Qt's isVisible()/geometry() can claim a
+    window is shown at a sane rect while Win32/compositing disagrees (e.g.
+    capture-affinity/MPO interaction) — this distinguishes the two.
+    """
+    if not is_windows():
+        return {}
+    try:
+        hwnd = window_handle(widget)
+        user32 = ctypes.windll.user32
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongW.restype = wintypes.LONG
+        rect = wintypes.RECT()
+        has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+        return {
+            "visible": bool(user32.IsWindowVisible(hwnd)),
+            "rect": (rect.left, rect.top, rect.right, rect.bottom) if has_rect else None,
+            "exstyle": f"0x{user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF:08x}",
+        }
+    except Exception:
+        LOG.debug("window_diagnostics failed", exc_info=True)
+        return {}
+
+
 def window_handle(widget) -> int:
     return int(widget.winId())
 
 
 def set_click_through(widget, enabled: bool) -> bool:
+    """Apply click-through window styles WITHOUT layered-window bits.
+
+    WS_EX_LAYERED (with or without WS_EX_TRANSPARENT) combined with
+    WDA_EXCLUDEFROMCAPTURE makes the window fail to composite on some
+    laptop GPU/driver stacks (invisible despite Win32 reporting it
+    visible). Actual mouse pass-through is therefore implemented by the
+    widget's WM_NCHITTEST -> HTTRANSPARENT override (see FrozenOverlay),
+    and this helper only keeps WS_EX_TOOLWINDOW while clearing the
+    layered/transparent style bits.
+    """
     if not is_windows():
         return False
     hwnd = window_handle(widget)
     user32 = ctypes.windll.user32
     current = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     if enabled:
-        updated = current | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
+        updated = (current | WS_EX_TOOLWINDOW) & ~WS_EX_LAYERED & ~WS_EX_TRANSPARENT
     else:
-        updated = current & ~WS_EX_TRANSPARENT
+        updated = current & ~WS_EX_LAYERED & ~WS_EX_TRANSPARENT
     return bool(user32.SetWindowLongW(hwnd, GWL_EXSTYLE, updated))
 
 

@@ -9,7 +9,13 @@ from PySide6.QtCore import Qt, QRect, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from app.utils.windows import exclude_from_capture, is_windows, set_click_through
+from app.utils.windows import (
+    exclude_from_capture,
+    is_windows,
+    set_click_through,
+    set_window_physical_rect,
+    window_diagnostics,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -89,6 +95,13 @@ def _select_screen(screens, mon_physical: QRect, device_name: str):
     for screen in screens:
         if _screen_name(screen) == device_name:
             return screen
+    # Prefer the screen whose hypothesized physical rect contains the
+    # monitor center (robust when names never match and origins are
+    # virtualized differently per display).
+    center = mon_physical.center()
+    for screen in screens:
+        if _hypothesized_physical_rect(screen).contains(center):
+            return screen
     best = None
     best_score = None
     for screen in screens:
@@ -165,7 +178,12 @@ class FrozenOverlay(QWidget):
             | Qt.WindowType.Tool
             | Qt.WindowType.NoDropShadowWindowHint
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # NOTE: deliberately NO WA_TranslucentBackground. The painted frame
+        # is fully opaque, and per-pixel-alpha layered windows combined with
+        # WDA_EXCLUDEFROMCAPTURE fail to composite (invisible overlay) on
+        # some laptop GPU/driver + Windows MPO stacks — while Qt/Win32 still
+        # report the window visible at the correct rect. An opaque window
+        # takes the standard affinity-exclusion path.
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 
@@ -176,6 +194,10 @@ class FrozenOverlay(QWidget):
         self._click_through = True
         self._excluded = False
         self._test_mode = False
+        # Diagnostic aid: draw a magenta border around the frozen frame so
+        # overlay visibility is unambiguous (frame content can look
+        # identical to the frozen Teams window underneath).
+        self.diagnostic_border = False
 
     @property
     def physical_rect(self) -> Optional[QRect]:
@@ -202,6 +224,9 @@ class FrozenOverlay(QWidget):
         self.setGeometry(logical)
         if self._pixmap is not None:
             self._pixmap.setDevicePixelRatio(dpr)
+        # Authoritative placement in physical pixels (bypasses any Qt
+        # logical-conversion error on scaled/secondary displays).
+        set_window_physical_rect(self, physical_rect)
         self.update()
 
     def show_frame(self, frame) -> None:
@@ -218,7 +243,15 @@ class FrozenOverlay(QWidget):
         if this pattern is not visible on the expected display, the problem
         is window placement/DPI/capture-affinity — not detection. Click the
         pattern to dismiss it early.
+
+        Diagnostic design: this pattern uses the PRODUCTION window setup
+        (opaque window + WDA_EXCLUDEFROMCAPTURE applied). If the pattern is
+        visible, the real frozen overlay will be too. (An earlier revision
+        skipped exclusion and appeared on a laptop where the production
+        overlay did not — affinity-excluded layered windows were the cause;
+        the overlay is now opaque to avoid that path.)
         """
+        physical_rect = self._on_screen_fallback(physical_rect)
         w = max(64, int(physical_rect.width()))
         h = max(64, int(physical_rect.height()))
         img = QImage(w, h, QImage.Format.Format_ARGB32)
@@ -256,23 +289,62 @@ class FrozenOverlay(QWidget):
         self._test_mode = True
         pixmap = QPixmap.fromImage(img)
         pixmap.setDevicePixelRatio(self._dpr)
-        LOG.info("FrozenOverlay TEST PATTERN requested for physical rect %s", physical_rect.getCoords())
-        self._show_pixmap(pixmap)
+        LOG.info(
+            "FrozenOverlay TEST PATTERN requested for physical rect %s "
+            "(production-identical: opaque window + capture exclusion ON)",
+            physical_rect.getCoords(),
+        )
+        self._show_pixmap(pixmap, exclude=True)
 
-    def _show_pixmap(self, pixmap: QPixmap) -> None:
+    @staticmethod
+    def _on_screen_fallback(physical_rect: QRect) -> QRect:
+        """Return physical_rect if it intersects a real (physical) monitor,
+        else a centered rect on the primary monitor. Guards against
+        virtualized/garbage coordinates putting the test pattern off-screen."""
+        try:
+            from app.utils.monitor_utils import enumerate_monitors
+
+            monitors = [m for m in enumerate_monitors() if not m.is_virtual]
+            if not monitors:
+                return physical_rect
+            for monitor in monitors:
+                mon_rect = QRect(monitor.left, monitor.top, monitor.width, monitor.height)
+                if physical_rect.intersects(mon_rect):
+                    return physical_rect
+            primary = monitors[0]
+            LOG.warning(
+                "Test pattern rect %s intersects no physical monitor; "
+                "falling back to center of monitor %d",
+                physical_rect.getCoords(), primary.index,
+            )
+            return QRect(
+                primary.left + primary.width // 5,
+                primary.top + primary.height // 5,
+                primary.width * 3 // 5,
+                primary.height * 3 // 5,
+            )
+        except Exception:
+            LOG.debug("On-screen fallback check failed", exc_info=True)
+            return physical_rect
+
+    def _show_pixmap(self, pixmap: QPixmap, exclude: bool = True) -> None:
         self._pixmap = pixmap
         self._visible = True
-        if not self._excluded:
+        if exclude and not self._excluded:
             self._excluded = exclude_from_capture(self)
             if not self._excluded:
                 LOG.warning("Overlay capture exclusion unavailable")
         self.show()
         self.raise_()
+        if self._physical_rect is not None:
+            set_window_physical_rect(self, self._physical_rect)
         self.update()
         LOG.info(
-            "FrozenOverlay shown: physical=%s geometry=%s dpr=%s excluded=%s test=%s",
+            "FrozenOverlay shown: physical=%s geometry=%s dpr=%s excluded=%s test=%s "
+            "pixmap_null=%s pixmap_size=%s",
             self._physical_rect.getCoords() if self._physical_rect is not None else None,
             self.geometry().getCoords(), self._dpr, self._excluded, self._test_mode,
+            pixmap.isNull(), (pixmap.width(), pixmap.height()),
         )
         QTimer.singleShot(0, self._log_after_show)
 
@@ -280,9 +352,10 @@ class FrozenOverlay(QWidget):
         try:
             screen = QApplication.screenAt(self.geometry().center())
             LOG.info(
-                "FrozenOverlay after show: widget_visible=%s geometry=%s screen=%s",
+                "FrozenOverlay after show: widget_visible=%s geometry=%s screen=%s win32=%s",
                 self.isVisible(), self.geometry().getCoords(),
                 _screen_name(screen) if screen is not None else "None",
+                window_diagnostics(self),
             )
         except Exception:
             LOG.debug("FrozenOverlay after-show check failed", exc_info=True)
@@ -293,6 +366,24 @@ class FrozenOverlay(QWidget):
             self._test_mode = False
             self._pixmap = None
             self.hide()
+
+    def nativeEvent(self, eventType, message):
+        """Click-through via hit-test, not window styles.
+
+        Returning HTTRANSPARENT for WM_NCHITTEST lets mouse input fall
+        through to the Teams window below while WS_EX_LAYERED stays clear
+        (layered + capture-excluded windows are invisible on some GPU
+        stacks). Inert when click-through is disabled (e.g. test pattern,
+        so it can be clicked to dismiss).
+        """
+        if self._click_through:
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0084:  # WM_NCHITTEST
+                    return True, -1  # HTTRANSPARENT
+            except Exception:
+                LOG.debug("WM_NCHITTEST handling failed", exc_info=True)
+        return super().nativeEvent(eventType, message)
 
     def mousePressEvent(self, event) -> None:
         if self._test_mode:
@@ -310,3 +401,6 @@ class FrozenOverlay(QWidget):
             return
         painter = QPainter(self)
         painter.drawPixmap(self.rect(), self._pixmap)
+        if self.diagnostic_border:
+            painter.setPen(QPen(QColor("#ff00ff"), 6))
+            painter.drawRect(self.rect().adjusted(3, 3, -3, -3))

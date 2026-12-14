@@ -221,6 +221,21 @@ class FreezeMonitorTests(unittest.TestCase):
         self.assertEqual(self.monitor._overlay.physical_rect, QRect(50, 60, 320, 180))
 
 
+    def test_overlay_visible_uses_only_clean_frames(self):
+        self.make_frozen()
+        self.assertTrue(self.monitor.overlay_visible)
+        # Dirty (overlay-contaminated) HIGH frame: ignored while visible.
+        self._seq += 1
+        self.monitor._capture.mailbox.put(make_frame(9), float(self._seq), self._seq, clean=False)
+        self.monitor._analysis_tick()
+        self.assertEqual(self.monitor.status, MonitorStatus.FROZEN)
+        # Clean HIGH frame: drives RECOVERING.
+        self._seq += 1
+        self.monitor._capture.mailbox.put(make_frame(10), float(self._seq), self._seq, clean=True)
+        self.monitor._analysis_tick()
+        self.assertEqual(self.monitor.status, MonitorStatus.RECOVERING)
+
+
 class MADAnalyzerTests(unittest.TestCase):
     def test_identical_zero_changed_positive(self):
         analyzer = MADAnalyzer()

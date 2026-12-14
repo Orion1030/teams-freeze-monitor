@@ -61,6 +61,7 @@ class MonitorConfig:
     recovery_threshold: float = 5.0
     buffer_limit: int = 20
     click_through: bool = True
+    diagnostic_border: bool = False
 
 
 class _MotionZone(Enum):
@@ -199,13 +200,19 @@ class FreezeMonitor(QObject):
             hwnd=self._config.target_hwnd,
             monitor_index=self._config.monitor_index,
             fps=self._config.capture_fps,
+            analysis_interval_ms=self._config.analysis_interval_ms,
         )
+        # Clean-grab coordination: capture thread asks (queued) for the
+        # overlay to be hidden around periodic overlay-free grabs.
+        self._capture.overlay_hide_requested.connect(self._hide_overlay_for_clean_grab)
+        self._capture.overlay_show_requested.connect(self._show_overlay_after_clean_grab)
 
     def _reset_state(self) -> None:
         if self._capture is not None:
             self._capture.mailbox.clear()
             # Capture restarts its sequence; stale frames/seq must not leak.
             self._capture.reset_sequence()
+            self._capture.set_overlay_visible(False)
         self._last_processed_seq = -1
         self._status = MonitorStatus.ACTIVE
         self._buffer = deque(maxlen=max(4, self._config.buffer_limit))
@@ -219,7 +226,12 @@ class FreezeMonitor(QObject):
     def _analysis_tick(self) -> None:
         if self._paused or self._capture is None:
             return
-        item = self._capture.mailbox.peek()
+        # While the overlay is visible, consume only clean (overlay-free)
+        # frames; a contaminated latest frame must never drive detection.
+        if self._overlay_visible:
+            item = self._capture.mailbox.peek_clean()
+        else:
+            item = self._capture.mailbox.peek()
         if item is None:
             return
         frame_arr, timestamp, seq = item
@@ -313,8 +325,11 @@ class FreezeMonitor(QObject):
             self._ensure_overlay()
             assert self._overlay is not None
             self._overlay.configure(self._get_capture_rect(), self._config.click_through)
+            self._overlay.diagnostic_border = bool(self._config.diagnostic_border)
             self._overlay.show_frame(self._last_valid_frame)
             self._overlay_visible = True
+            if self._capture is not None:
+                self._capture.set_overlay_visible(True)
             self.overlay_visibility_changed.emit(True)
             LOG.info("Frozen overlay shown (last valid Teams frame)")
         elif self._status == MonitorStatus.ACTIVE and self._overlay_visible:
@@ -334,7 +349,27 @@ class FreezeMonitor(QObject):
             self._overlay.hide_overlay()
         if self._overlay_visible:
             self._overlay_visible = False
+            if self._capture is not None:
+                self._capture.set_overlay_visible(False)
+                # Drop any contaminated latest frame captured while shown.
+                self._capture.mailbox.clear()
             self.overlay_visibility_changed.emit(False)
+
+    @Slot()
+    def _hide_overlay_for_clean_grab(self) -> None:
+        """GUI thread: hide the overlay so the capture thread's grab cannot
+        contain it, then release the waiting capture thread."""
+        if self._overlay is not None:
+            self._overlay.hide_overlay()
+        if self._capture is not None:
+            self._capture.notify_overlay_hidden()
+
+    @Slot()
+    def _show_overlay_after_clean_grab(self) -> None:
+        """GUI thread: re-show the frozen frame after a clean grab."""
+        if (self._overlay_visible and self._overlay is not None
+                and self._last_valid_frame is not None):
+            self._overlay.show_frame(self._last_valid_frame)
 
     def _get_capture_rect(self) -> QRect:
         if self._capture is not None:
@@ -355,7 +390,17 @@ class FreezeMonitor(QObject):
         contig = np.ascontiguousarray(arr)  # keep alive until copy() completes
         if contig.ndim == 3 and contig.shape[2] == 4:      # BGRA
             h, w = contig.shape[:2]
-            img = QImage(contig.data, w, h, contig.strides[0],
+            # DXGI/mss alpha is undefined on some drivers (can be 0). The
+            # desktop is opaque, so force alpha=255 on our OWN copy (never
+            # mutating the published mailbox frame): a 0-alpha pixmap drawn
+            # with SourceOver would paint (nearly) nothing.
+            owned = contig.copy()
+            try:
+                LOG.debug("BGRA alpha sampled mean=%.2f", float(owned[::16, ::16, 3].mean()))
+            except Exception:
+                pass
+            owned[:, :, 3] = 255
+            img = QImage(owned.data, w, h, owned.strides[0],
                          QImage.Format.Format_ARGB32)
             return img.copy()
         if contig.ndim == 3 and contig.shape[2] == 3:      # BGR

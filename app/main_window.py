@@ -23,6 +23,7 @@ from app.models.app_config import ConfigStore
 from app.overlays.status_overlay import StatusOverlay
 from app.settings_dialog import SettingsDialog
 from app.ui.window_selector import WindowSelectorWidget
+from app.utils.windows import process_dpi_awareness
 
 LOG = logging.getLogger(__name__)
 
@@ -69,6 +70,8 @@ class MainWindow(QMainWindow):
         # can be started from the overlay itself.
         self._configure_status_overlay()
         self.append_log("Application started")
+        self.append_log(f"Process DPI awareness: {process_dpi_awareness()}")
+        LOG.info("Process DPI awareness: %s", process_dpi_awareness())
 
     def _create_monitor_config(self) -> MonitorConfig:
         return MonitorConfig(

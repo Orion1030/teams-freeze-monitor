@@ -148,8 +148,10 @@ class WGCCapture:
             LOG.exception("WGC initialization failed")
             return False
 
-    def start(self, frame_callback: Callable[[np.ndarray], None]) -> bool:
-        """Start capturing frames."""
+    def start(self, frame_callback: Callable[[np.ndarray], None], **_ignored) -> bool:
+        """Start capturing frames. Extra clean-grab hooks are accepted and
+        ignored: window capture never includes the overlay, so every frame
+        is clean by construction."""
         if not self._running and self._frame_pool:
             self._frame_callback = frame_callback
             self._running = True
@@ -208,6 +210,9 @@ class WGCCaptureFallback:
         self._sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
         self._running = False
         self._frame_callback: Optional[Callable[[np.ndarray], None]] = None
+        self._should_clean = None
+        self._begin_clean = None
+        self._end_clean = None
         self._capture_thread: Optional[threading.Thread] = None
         self._frame_count = 0
         self._last_frame_time = 0.0
@@ -246,10 +251,13 @@ class WGCCaptureFallback:
     def initialize(self) -> bool:
         return True
 
-    def start(self, frame_callback: Callable[[np.ndarray], None]) -> bool:
+    def start(self, frame_callback, should_clean=None, begin_clean=None, end_clean=None) -> bool:
         if self._running:
             return False
         self._frame_callback = frame_callback
+        self._should_clean = should_clean
+        self._begin_clean = begin_clean
+        self._end_clean = end_clean
         self._running = True
         self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._capture_thread.start()
@@ -264,13 +272,26 @@ class WGCCaptureFallback:
         import time
         while self._running:
             start = time.perf_counter()
+            clean = True
+            begun = False
             try:
+                # Clean-grab gate: while the frozen overlay is visible, the
+                # manager periodically hides it (GUI thread, via queued
+                # signal), waits for confirmation, and only then grabs, so
+                # the frame cannot contain the overlay even when the
+                # screen-capture path ignores WDA_EXCLUDEFROMCAPTURE.
+                if self._should_clean is not None:
+                    clean = bool(self._should_clean())
+                if clean and self._begin_clean is not None:
+                    self._begin_clean()
+                    begun = True
+
                 # Refresh capture region in case window moved
                 if self.hwnd is not None:
                     self._monitor = self._get_capture_region()
                     self._width = self._monitor["width"]
                     self._height = self._monitor["height"]
-                
+
                 raw = self._sct.grab(self._monitor)
                 # Convert to numpy array (BGRA)
                 img = np.frombuffer(raw.bgra, dtype=np.uint8).reshape(
@@ -279,10 +300,16 @@ class WGCCaptureFallback:
                 self._frame_count += 1
                 self._last_frame_time = time.time()
                 if self._frame_callback:
-                    self._frame_callback(img.copy())
+                    self._frame_callback(img.copy(), clean)
             except Exception as e:
                 LOG.exception("Capture loop error")
-            
+            finally:
+                if begun and self._end_clean is not None:
+                    try:
+                        self._end_clean()
+                    except Exception:
+                        LOG.debug("end_clean hook failed", exc_info=True)
+
             # Throttle to configured fps
             elapsed = time.perf_counter() - start
             sleep_time = max(0, 1 / self.fps - elapsed)
@@ -322,18 +349,30 @@ class LatestFrameMailbox:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._latest: Optional[tuple[np.ndarray, float, int]] = None
+        # Newest frame captured while the frozen overlay was hidden (or
+        # via a window-only capture source). While the overlay is visible,
+        # analysis consumes only clean frames so an overlay that the
+        # capture path cannot exclude cannot feed back into detection.
+        self._latest_clean: Optional[tuple[np.ndarray, float, int]] = None
 
-    def put(self, frame: np.ndarray, timestamp: float, seq: int) -> None:
+    def put(self, frame: np.ndarray, timestamp: float, seq: int, clean: bool = True) -> None:
         with self._lock:
             self._latest = (frame, timestamp, seq)
+            if clean:
+                self._latest_clean = (frame, timestamp, seq)
 
     def peek(self) -> Optional[tuple[np.ndarray, float, int]]:
         with self._lock:
             return self._latest
 
+    def peek_clean(self) -> Optional[tuple[np.ndarray, float, int]]:
+        with self._lock:
+            return self._latest_clean
+
     def clear(self) -> None:
         with self._lock:
             self._latest = None
+            self._latest_clean = None
 
 
 def _physical_window_rect(hwnd: Optional[int]) -> dict | None:
@@ -366,8 +405,16 @@ class CaptureManager(QObject):
     capture_started = Signal()
     capture_stopped = Signal()
     capture_error = Signal(str)
+    # Emitted from the capture thread (queued to the GUI thread) around a
+    # clean grab while the frozen overlay is visible. FreezeMonitor hides
+    # the overlay widget, calls notify_overlay_hidden(), and re-shows it
+    # after the grab — so screen capture can never contain the overlay,
+    # even where DXGI duplication ignores WDA_EXCLUDEFROMCAPTURE.
+    overlay_hide_requested = Signal()
+    overlay_show_requested = Signal()
 
-    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1, fps: int = 30):
+    def __init__(self, hwnd: Optional[int] = None, monitor_index: int = 1, fps: int = 30,
+                 analysis_interval_ms: int = 250):
         super().__init__()
         self.mailbox = LatestFrameMailbox()
         self._hwnd = hwnd
@@ -375,6 +422,53 @@ class CaptureManager(QObject):
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._running = False
+        self._overlay_visible = False
+        self._overlay_hidden = threading.Event()
+        self._overlay_hidden.set()
+        self._hide_timeout_warned = False
+        self._clean_counter = 0
+        interval_s = max(50, int(analysis_interval_ms)) / 1000.0
+        self._clean_every = max(1, round(interval_s * max(1, int(fps))))
+
+    def set_overlay_visible(self, visible: bool) -> None:
+        """Tell capture the frozen overlay is on screen (GUI thread)."""
+        self._overlay_visible = bool(visible)
+        if not visible:
+            self._clean_counter = 0
+
+    def notify_overlay_hidden(self) -> None:
+        """Called by FreezeMonitor (GUI thread) once the overlay is hidden."""
+        self._hide_timeout_warned = False
+        self._overlay_hidden.set()
+
+    def _should_clean_grab(self) -> bool:
+        """Capture-thread only: True if this grab must be overlay-free."""
+        if not self._overlay_visible:
+            self._clean_counter = 0
+            return True
+        self._clean_counter += 1
+        if self._clean_counter >= self._clean_every:
+            self._clean_counter = 0
+            return True
+        return False
+
+    def _begin_clean_grab(self) -> None:
+        """Capture-thread only: hide overlay via queued signal and wait."""
+        if not self._overlay_visible:
+            return
+        self._overlay_hidden.clear()
+        self.overlay_hide_requested.emit()
+        if not self._overlay_hidden.wait(timeout=0.5):
+            if not self._hide_timeout_warned:
+                self._hide_timeout_warned = True
+                LOG.warning(
+                    "Overlay hide for clean grab timed out; frame may contain the overlay"
+                )
+
+    def _end_clean_grab(self) -> None:
+        """Capture-thread only: ask the GUI thread to re-show the overlay."""
+        if self._overlay_visible:
+            self.overlay_show_requested.emit()
 
     def reset_sequence(self) -> None:
         """Restart the published sequence (thread-safe; called on start/configure)."""
@@ -385,16 +479,22 @@ class CaptureManager(QObject):
         if self._running:
             return True
 
-        def callback(frame: np.ndarray) -> None:
+        def callback(frame: np.ndarray, clean: bool = True) -> None:
             # frame is a newly owned copy from the capture source
             # (mss path copies in WGCCaptureFallback); publish only.
             # Sequence assignment and publication are atomic so seq is
             # monotonic in the mailbox even across a concurrent reset.
             with self._seq_lock:
                 self._seq += 1
-                self.mailbox.put(frame, time.time(), self._seq)
+                self.mailbox.put(frame, time.time(), self._seq, clean=clean)
 
-        if self._capture.start(callback):
+        started = self._capture.start(
+            callback,
+            should_clean=self._should_clean_grab,
+            begin_clean=self._begin_clean_grab,
+            end_clean=self._end_clean_grab,
+        )
+        if started:
             self._running = True
             self.capture_started.emit()
             return True
@@ -404,6 +504,9 @@ class CaptureManager(QObject):
     def stop(self) -> None:
         if self._running:
             self._running = False
+            # Clear first so a capture thread mid-clean-grab cannot start
+            # a new hide wait while the GUI thread is joining it.
+            self.set_overlay_visible(False)
             self._capture.stop()
             self.capture_stopped.emit()
 

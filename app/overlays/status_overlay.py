@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QPushButton, QWidget
 
 from app.core.monitor import MonitorStatus
 from app.overlays.frozen_overlay import _physical_to_logical
-from app.utils.windows import exclude_from_capture
+from app.utils.windows import window_diagnostics
 
 LOG = logging.getLogger(__name__)
 
@@ -90,7 +90,11 @@ class StatusOverlay(QWidget):
         if enabled:
             self.show()
             self.raise_()
-            excluded = exclude_from_capture(self)
+            # No WDA_EXCLUDEFROMCAPTURE here: this small translucent/layered
+            # indicator becomes invisible on some laptop GPU stacks when
+            # affinity-excluded. Its 48x24px contamination of a captured
+            # Teams frame is negligible for MAD, so visibility wins.
+            excluded = False
             LOG.info(
                 "StatusOverlay shown: physical=%s logical=%s geometry=%s dpr=%s excluded=%s",
                 physical.getCoords(), logical.getCoords(), self.geometry().getCoords(), dpr, excluded,
@@ -105,10 +109,11 @@ class StatusOverlay(QWidget):
         try:
             screen = QApplication.screenAt(self.geometry().center())
             LOG.info(
-                "StatusOverlay after show: widget_visible=%s geometry=%s screen=%s",
+                "StatusOverlay after show: widget_visible=%s geometry=%s screen=%s win32=%s",
                 self.isVisible(), self.geometry().getCoords(),
                 (screen.name() if callable(getattr(screen, "name", None)) else getattr(screen, "name", None))
                 if screen is not None else "None",
+                window_diagnostics(self),
             )
         except Exception:
             LOG.debug("StatusOverlay after-show check failed", exc_info=True)

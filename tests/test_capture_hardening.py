@@ -5,7 +5,7 @@ import numpy as np
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.core.mad_analyzer import MADAnalyzer
-from app.core.wgc_capture import CaptureManager, _physical_window_rect
+from app.core.wgc_capture import CaptureManager, LatestFrameMailbox, _physical_window_rect
 
 _app = QApplication.instance() or QApplication([])
 
@@ -39,6 +39,25 @@ class MADResizeTests(unittest.TestCase):
         self.assertIsNone(result.score)
 
 
+class MailboxCleanSlotTests(unittest.TestCase):
+    def test_clean_slot_survives_dirty_overwrites(self):
+        mailbox = LatestFrameMailbox()
+        mailbox.put(noise_frame(4, 4, 1), 1.0, 1, clean=False)
+        self.assertIsNone(mailbox.peek_clean())
+        self.assertEqual(mailbox.peek()[2], 1)
+
+        mailbox.put(noise_frame(4, 4, 2), 2.0, 2, clean=True)
+        self.assertEqual(mailbox.peek_clean()[2], 2)
+
+        mailbox.put(noise_frame(4, 4, 3), 3.0, 3, clean=False)
+        self.assertEqual(mailbox.peek()[2], 3)
+        self.assertEqual(mailbox.peek_clean()[2], 2)
+
+        mailbox.clear()
+        self.assertIsNone(mailbox.peek())
+        self.assertIsNone(mailbox.peek_clean())
+
+
 class CaptureManagerStatsTests(unittest.TestCase):
     def test_get_stats_reports_live_window_rect(self):
         widget = QWidget()
@@ -57,6 +76,22 @@ class CaptureManagerStatsTests(unittest.TestCase):
         finally:
             manager.stop()
             widget.close()
+
+    def test_clean_grab_cadence(self):
+        manager = CaptureManager(monitor_index=1, fps=8, analysis_interval_ms=250)
+        try:
+            self.assertEqual(manager._clean_every, 2)
+            # Overlay hidden: every grab is clean.
+            self.assertTrue(manager._should_clean_grab())
+            # Overlay visible: one clean grab per analysis interval (2 grabs).
+            manager.set_overlay_visible(True)
+            self.assertFalse(manager._should_clean_grab())
+            self.assertTrue(manager._should_clean_grab())
+            self.assertFalse(manager._should_clean_grab())
+            manager.set_overlay_visible(False)
+            self.assertTrue(manager._should_clean_grab())
+        finally:
+            manager.stop()
 
     def test_sequence_starts_and_resets(self):
         manager = CaptureManager(monitor_index=1, fps=30)
